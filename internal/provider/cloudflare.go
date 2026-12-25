@@ -3,10 +3,15 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/cloudflare/cloudflare-go"
+	"github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/dns"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/zones"
+	"golang.org/x/time/rate"
 
 	"github.com/davidborzek/munpae/internal/endpoint"
 	"github.com/davidborzek/munpae/internal/plan"
@@ -15,13 +20,22 @@ import (
 // proxiedLabel carries a per-record Cloudflare proxied override in Endpoint.Labels.
 const proxiedLabel = "cloudflare-proxied"
 
-// cfAPI is the subset of cloudflare-go the provider uses (fakeable in tests).
+// cfZone and cfRecord are the fields the provider needs from the Cloudflare API.
+type cfZone struct{ ID, Name string }
+
+type cfRecord struct {
+	ID, Type, Name, Content string
+	TTL                     int
+	Proxied                 bool
+}
+
+// cfAPI is the subset of the Cloudflare API the provider uses (fakeable in tests).
 type cfAPI interface {
-	ListZones(ctx context.Context, z ...string) ([]cloudflare.Zone, error)
-	ListDNSRecords(ctx context.Context, rc *cloudflare.ResourceContainer, params cloudflare.ListDNSRecordsParams) ([]cloudflare.DNSRecord, *cloudflare.ResultInfo, error)
-	CreateDNSRecord(ctx context.Context, rc *cloudflare.ResourceContainer, params cloudflare.CreateDNSRecordParams) (cloudflare.DNSRecord, error)
-	UpdateDNSRecord(ctx context.Context, rc *cloudflare.ResourceContainer, params cloudflare.UpdateDNSRecordParams) (cloudflare.DNSRecord, error)
-	DeleteDNSRecord(ctx context.Context, rc *cloudflare.ResourceContainer, recordID string) error
+	ListZones(ctx context.Context) ([]cfZone, error)
+	ListDNSRecords(ctx context.Context, zoneID string) ([]cfRecord, error)
+	CreateDNSRecord(ctx context.Context, zoneID string, r cfRecord) error
+	UpdateDNSRecord(ctx context.Context, zoneID string, r cfRecord) error
+	DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error
 }
 
 // Cloudflare programs DNS records in every zone the API token can access.
@@ -37,11 +51,7 @@ func NewCloudflare(token string, proxied bool) (*Cloudflare, error) {
 	if token == "" {
 		return nil, fmt.Errorf("cloudflare: API token required (MUNPAE_CF_API_TOKEN)")
 	}
-	api, err := cloudflare.NewWithAPIToken(token)
-	if err != nil {
-		return nil, fmt.Errorf("cloudflare client: %w", err)
-	}
-	return &Cloudflare{api: api, proxied: proxied}, nil
+	return &Cloudflare{api: newCFClient(option.WithAPIToken(token)), proxied: proxied}, nil
 }
 
 // Records lists A/AAAA/CNAME/TXT across all accessible zones, merging records
@@ -54,9 +64,9 @@ func (c *Cloudflare) Records(ctx context.Context) ([]endpoint.Endpoint, error) {
 	byKey := map[string]*endpoint.Endpoint{}
 	var order []string
 	for _, z := range zones {
-		recs, err := c.listRecords(ctx, z.ID)
+		recs, err := c.api.ListDNSRecords(ctx, z.ID)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("cloudflare list records: %w", err)
 		}
 		for _, r := range recs {
 			rt, ok := recordType(r.Type)
@@ -79,7 +89,7 @@ func (c *Cloudflare) Records(ctx context.Context) ([]endpoint.Endpoint, error) {
 			}
 			ep := endpoint.New(name, []string{content}, rt, int64(r.TTL))
 			if rt != endpoint.TypeTXT {
-				ep.Labels = map[string]string{proxiedLabel: strconv.FormatBool(r.Proxied != nil && *r.Proxied)}
+				ep.Labels = map[string]string{proxiedLabel: strconv.FormatBool(r.Proxied)}
 			}
 			byKey[key] = &ep
 			order = append(order, key)
@@ -90,24 +100,6 @@ func (c *Cloudflare) Records(ctx context.Context) ([]endpoint.Endpoint, error) {
 		out = append(out, *byKey[k])
 	}
 	return out, nil
-}
-
-// listRecords returns every DNS record in a zone, following pagination.
-func (c *Cloudflare) listRecords(ctx context.Context, zoneID string) ([]cloudflare.DNSRecord, error) {
-	var all []cloudflare.DNSRecord
-	params := cloudflare.ListDNSRecordsParams{}
-	for {
-		recs, info, err := c.api.ListDNSRecords(ctx, cloudflare.ZoneIdentifier(zoneID), params)
-		if err != nil {
-			return nil, fmt.Errorf("cloudflare list records: %w", err)
-		}
-		all = append(all, recs...)
-		if info == nil || !info.HasMorePages() {
-			break
-		}
-		params.ResultInfo = info.Next()
-	}
-	return all, nil
 }
 
 // ApplyChanges creates/updates/deletes records, resolving each to its zone and
@@ -128,9 +120,9 @@ func (c *Cloudflare) ApplyChanges(ctx context.Context, ch *plan.Changes) error {
 	type ref struct{ zone, record string }
 	index := map[string][]ref{}
 	for _, z := range zones {
-		recs, err := c.listRecords(ctx, z.ID)
+		recs, err := c.api.ListDNSRecords(ctx, z.ID)
 		if err != nil {
-			return err
+			return fmt.Errorf("cloudflare list records: %w", err)
 		}
 		for _, r := range recs {
 			key := r.Type + "/" + strings.TrimSuffix(r.Name, ".")
@@ -149,7 +141,7 @@ func (c *Cloudflare) ApplyChanges(ctx context.Context, ch *plan.Changes) error {
 			return err
 		}
 		for _, t := range e.Targets {
-			if _, err := c.api.CreateDNSRecord(ctx, cloudflare.ZoneIdentifier(zid), c.createParams(e, t)); err != nil {
+			if err := c.api.CreateDNSRecord(ctx, zid, c.record(e, t, "")); err != nil {
 				return fmt.Errorf("cloudflare create %s: %w", e.DNSName, err)
 			}
 		}
@@ -157,7 +149,7 @@ func (c *Cloudflare) ApplyChanges(ctx context.Context, ch *plan.Changes) error {
 	}
 	del := func(refs []ref) error {
 		for _, r := range refs {
-			if err := c.api.DeleteDNSRecord(ctx, cloudflare.ZoneIdentifier(r.zone), r.record); err != nil {
+			if err := c.api.DeleteDNSRecord(ctx, r.zone, r.record); err != nil {
 				return fmt.Errorf("cloudflare delete: %w", err)
 			}
 		}
@@ -173,7 +165,7 @@ func (c *Cloudflare) ApplyChanges(ctx context.Context, ch *plan.Changes) error {
 		refs := index[e.Key()]
 		if len(refs) == 1 && len(e.Targets) == 1 { // in-place single-value update
 			r := refs[0]
-			if _, err := c.api.UpdateDNSRecord(ctx, cloudflare.ZoneIdentifier(r.zone), c.updateParams(e, e.Targets[0], r.record)); err != nil {
+			if err := c.api.UpdateDNSRecord(ctx, r.zone, c.record(e, e.Targets[0], r.record)); err != nil {
 				return fmt.Errorf("cloudflare update %s: %w", e.DNSName, err)
 			}
 			continue
@@ -194,26 +186,15 @@ func (c *Cloudflare) ApplyChanges(ctx context.Context, ch *plan.Changes) error {
 	return nil
 }
 
-func (c *Cloudflare) createParams(e endpoint.Endpoint, target string) cloudflare.CreateDNSRecordParams {
-	proxied := c.proxiedFor(e)
-	return cloudflare.CreateDNSRecordParams{
-		Type:    string(e.RecordType),
-		Name:    e.DNSName,
-		Content: quoteTXT(e.RecordType, target),
-		TTL:     c.ttl(e),
-		Proxied: &proxied,
-	}
-}
-
-func (c *Cloudflare) updateParams(e endpoint.Endpoint, target, recordID string) cloudflare.UpdateDNSRecordParams {
-	proxied := c.proxiedFor(e)
-	return cloudflare.UpdateDNSRecordParams{
+// record builds the desired Cloudflare record for one target; recordID is empty on create.
+func (c *Cloudflare) record(e endpoint.Endpoint, target, recordID string) cfRecord {
+	return cfRecord{
 		ID:      recordID,
 		Type:    string(e.RecordType),
 		Name:    e.DNSName,
 		Content: quoteTXT(e.RecordType, target),
 		TTL:     c.ttl(e),
-		Proxied: &proxied,
+		Proxied: c.proxiedFor(e),
 	}
 }
 
@@ -263,4 +244,117 @@ func longestZone(name string, zones []string) string {
 		}
 	}
 	return best
+}
+
+// Page sizes and pacing as in cloudflare-go v0, which this adapter replaced.
+const (
+	cfZonesPerPage   = 50
+	cfRecordsPerPage = 100
+	cfRequestsPerSec = 4 // Cloudflare's default API limit: 1200 requests / 5 min
+	cfMaxRetries     = 3
+)
+
+// cfClient adapts the cloudflare-go SDK to cfAPI.
+type cfClient struct{ client *cloudflare.Client }
+
+func newCFClient(opts ...option.RequestOption) *cfClient {
+	limiter := rate.NewLimiter(rate.Limit(cfRequestsPerSec), 1)
+	// The SDK also picks up CLOUDFLARE_* env auth; only the configured token may count.
+	opts = append([]option.RequestOption{
+		option.WithBaseURL("https://api.cloudflare.com/client/v4/"),
+		option.WithHeaderDel("X-Auth-Key"),
+		option.WithHeaderDel("X-Auth-Email"),
+		option.WithHeaderDel("X-Auth-User-Service-Key"),
+		option.WithMaxRetries(cfMaxRetries),
+		option.WithMiddleware(func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+			if err := limiter.Wait(req.Context()); err != nil {
+				return nil, err
+			}
+			return next(req)
+		}),
+	}, opts...)
+	return &cfClient{client: cloudflare.NewClient(opts...)}
+}
+
+// The SDK auto-pager fetches follow-up pages with context.Background(), so pages
+// are walked by hand to keep cancellation; a short page ends the listing.
+
+func (c *cfClient) ListZones(ctx context.Context) ([]cfZone, error) {
+	var out []cfZone
+	for page := 1; ; page++ {
+		res, err := c.client.Zones.List(ctx, zones.ZoneListParams{
+			Page:    cloudflare.F(float64(page)),
+			PerPage: cloudflare.F(float64(cfZonesPerPage)),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, z := range res.Result {
+			out = append(out, cfZone{ID: z.ID, Name: z.Name})
+		}
+		if len(res.Result) < cfZonesPerPage {
+			return out, nil
+		}
+	}
+}
+
+func (c *cfClient) ListDNSRecords(ctx context.Context, zoneID string) ([]cfRecord, error) {
+	var out []cfRecord
+	for page := 1; ; page++ {
+		res, err := c.client.DNS.Records.List(ctx, dns.RecordListParams{
+			ZoneID:  cloudflare.F(zoneID),
+			Page:    cloudflare.F(float64(page)),
+			PerPage: cloudflare.F(float64(cfRecordsPerPage)),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range res.Result {
+			out = append(out, cfRecord{
+				ID:      r.ID,
+				Type:    string(r.Type),
+				Name:    r.Name,
+				Content: r.Content,
+				TTL:     int(r.TTL),
+				Proxied: r.Proxied,
+			})
+		}
+		if len(res.Result) < cfRecordsPerPage {
+			return out, nil
+		}
+	}
+}
+
+func (c *cfClient) CreateDNSRecord(ctx context.Context, zoneID string, r cfRecord) error {
+	_, err := c.client.DNS.Records.New(ctx, dns.RecordNewParams{
+		ZoneID: cloudflare.F(zoneID),
+		Body: dns.RecordNewParamsBody{
+			Type:    cloudflare.F(dns.RecordNewParamsBodyType(r.Type)),
+			Name:    cloudflare.F(r.Name),
+			Content: cloudflare.F(r.Content),
+			TTL:     cloudflare.F(dns.TTL(r.TTL)),
+			Proxied: cloudflare.F(r.Proxied),
+		},
+	})
+	return err
+}
+
+// UpdateDNSRecord patches the record in place (PATCH, like cloudflare-go v0 did).
+func (c *cfClient) UpdateDNSRecord(ctx context.Context, zoneID string, r cfRecord) error {
+	_, err := c.client.DNS.Records.Edit(ctx, r.ID, dns.RecordEditParams{
+		ZoneID: cloudflare.F(zoneID),
+		Body: dns.RecordEditParamsBody{
+			Type:    cloudflare.F(dns.RecordEditParamsBodyType(r.Type)),
+			Name:    cloudflare.F(r.Name),
+			Content: cloudflare.F(r.Content),
+			TTL:     cloudflare.F(dns.TTL(r.TTL)),
+			Proxied: cloudflare.F(r.Proxied),
+		},
+	})
+	return err
+}
+
+func (c *cfClient) DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error {
+	_, err := c.client.DNS.Records.Delete(ctx, recordID, dns.RecordDeleteParams{ZoneID: cloudflare.F(zoneID)})
+	return err
 }

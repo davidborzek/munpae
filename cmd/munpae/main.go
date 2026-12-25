@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/docker/docker/client"
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 
 	"github.com/davidborzek/munpae/internal/config"
 	"github.com/davidborzek/munpae/internal/metrics"
@@ -26,7 +26,7 @@ import (
 var version = "dev"
 
 func main() {
-	app := &cli.App{
+	cmd := &cli.Command{
 		Name:    "munpae",
 		Usage:   "publish DNS records for Docker workloads — an external-dns for plain Docker/Compose",
 		Version: version,
@@ -37,17 +37,27 @@ func main() {
 			&cli.BoolFlag{
 				Name:    "dry-run",
 				Usage:   "log the plan without changing any DNS records",
-				EnvVars: []string{"MUNPAE_DRY_RUN"},
+				Sources: cli.EnvVars("MUNPAE_DRY_RUN"),
 			},
 		},
 		Action: runApp,
+		// Same output as the default, but returns a silent error so main does not print it twice.
+		OnUsageError: func(_ context.Context, cmd *cli.Command, err error, _ bool) error {
+			fmt.Fprintf(os.Stderr, "Incorrect Usage: %s\n\n", err)
+			_ = cli.ShowRootCommandHelp(cmd)
+			return cli.Exit("", 1)
+		},
 	}
-	if err := app.Run(os.Args); err != nil {
+	if err := cmd.Run(context.Background(), os.Args); err != nil {
+		// cli/v3 returns env parse errors without printing them; usage errors and runApp print their own.
+		if msg := err.Error(); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
 		os.Exit(1)
 	}
 }
 
-func runApp(c *cli.Context) error {
+func runApp(_ context.Context, c *cli.Command) error {
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config", "error", err)
